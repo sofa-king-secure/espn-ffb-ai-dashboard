@@ -18,6 +18,7 @@ installed espn-api source (0.46.x):
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 
 import requests as _requests
@@ -263,6 +264,20 @@ def build_snapshot(league, team, settings: Settings, fa_pool_per_pos: int = 75, 
         matchup, box_players = _matchup(league, team, week)
         roster = _roster(league, team, scoring_period, box_players)
     league_rosters = _league_rosters(league, team, scoring_period, week, future=bool(week_offset))
+    try:
+        (pending_raw, pending_retired), pending_error = fetch_live_pending(
+            league, team.team_id, status.get("transactionScoringPeriod"), with_retired=True), None
+    except Exception as exc:  # writer refuses roster moves while this is unknown
+        pending_raw, pending_retired, pending_error = [], [], str(exc)
+    acq = settings_raw.get("acquisitionSettings") or {}
+    faab = {"using": bool(acq.get("isUsingAcquisitionBudget")), "budget": acq.get("acquisitionBudget"),
+            "spent": None}
+    try:
+        for t in _raw(league, "mTeam").get("teams", []):
+            if t.get("id") == team.team_id:
+                faab["spent"] = (t.get("transactionCounter") or {}).get("acquisitionBudgetSpent")
+    except Exception:
+        pass
     owners = [m.get("id", "") if isinstance(m, dict) else str(m) for m in (team.owners or [])]
     _, clean_swid = sanitize_cookies("", settings.swid)
 
@@ -287,7 +302,13 @@ def build_snapshot(league, team, settings: Settings, fa_pool_per_pos: int = 75, 
         "slot_counts": slot_counts,
         "league_rosters": league_rosters,
         "pro_games": pro_games(league, week),
-        "pending": pending_transactions(league, team.team_id),
+        "pending_raw": pending_raw,
+        "pending_retired": pending_retired,
+        "pending": pending_transactions(league, team.team_id, pending_raw) if pending_error is None else
+                   [{"type": "NOTICE", "status": "ERROR", "process_date": "", "partner": "", "incoming": [],
+                     "outgoing": [], "note": f"Could not read pending moves: {pending_error}"}],
+        "pending_error": pending_error,
+        "faab": faab,
         "free_agents": free_agents(league, week, fa_pool_per_pos),
         "swid_owns_team": clean_swid.lower() in {o.lower() for o in owners} if owners else False,
     }
@@ -419,14 +440,77 @@ def _roster(league, team, scoring_period, box_players, week=None, data=None, fut
     return roster
 
 
-def pending_transactions(league, team_id: int) -> list:
-    """mPendingTransactions for my team, with names resolved even for free agents."""
+QUEUE_TYPES = ("WAIVER", "TRADE_PROPOSAL", "TRADE_ACCEPT", "TRADE_DECLINE", "TRADE_VETO", "TRADE_UPHOLD", "TRADE_ERROR")
+LIVE_KINDS = ("WAIVER", "TRADE_PROPOSAL")
+
+
+def unretired_pending(pending_body: dict | None, log_bodies: list[dict], team_id: int) -> list[dict]:
+    """My team's live queued transactions (waiver claims, trade offers), as raw ESPN rows.
+
+    ESPN serves the queue under view=mPendingTransactions as "pendingTransactions"; private leagues
+    sometimes omit the key even when something is queued. So the transaction log (mTransactions2)
+    is always folded in: a PENDING row is still live unless a later row (CANCEL / PROCESS) names it
+    in relatedTransactionId, or the row reports a settled status. A trade offer counts when my team
+    is on either side; an expired offer is not live. (Shapes per jwulff/fantasy-sports #109/#144.)
+    """
+    now_ms = time.time() * 1000
+    queue = [r for r in ((pending_body or {}).get("pendingTransactions")
+                         or (pending_body or {}).get("transactions") or []) if isinstance(r, dict)]
+    log = [r for b in log_bodies for r in ((b or {}).get("transactions") or []) if isinstance(r, dict)]
+    retired = {r.get("relatedTransactionId") for r in log + queue if r.get("relatedTransactionId")}
+
+    def mine(r):
+        if r.get("teamId") == team_id:
+            return True
+        return any(it.get("fromTeamId") == team_id or it.get("toTeamId") == team_id for it in r.get("items") or [])
+
+    out, seen = [], set()
+    for r in queue + log:
+        rid = r.get("id")
+        status = str(r.get("status") or "")
+        if (not rid or rid in seen or r.get("type") not in LIVE_KINDS or status != "PENDING"
+                or rid in retired or r.get("relatedTransactionId") or not mine(r)):
+            continue
+        if r.get("expirationDate") and r["expirationDate"] < now_ms:
+            continue
+        seen.add(rid)
+        out.append(r)
+    return out
+
+
+def retired_ids(pending_body: dict | None, log_bodies: list[dict]) -> list[str]:
+    """Transaction ids that a later CANCEL/PROCESS row names: those claims are settled."""
+    rows = [r for b in [pending_body or {}] + list(log_bodies) for r in ((b or {}).get("pendingTransactions")
+            or (b or {}).get("transactions") or []) if isinstance(r, dict)]
+    return sorted({r["relatedTransactionId"] for r in rows if r.get("relatedTransactionId")})
+
+
+def fetch_live_pending(league, team_id: int, transaction_period: int | None, with_retired: bool = False):
+    """Queue view + transaction log for the transaction period and the one before it."""
+    pending_body = _raw(league, "mPendingTransactions")
+    periods = sorted({p for p in (transaction_period, (transaction_period or 0) - 1, league.scoringPeriodId)
+                      if p and p >= 1})
+    flt = json.dumps({"transactions": {"filterType": {"value": list(QUEUE_TYPES)}}})
+    logs = []
+    for sp in periods:
+        try:
+            logs.append(league.espn_request.league_get(params={"view": "mTransactions2", "scoringPeriodId": sp},
+                                                       headers={"x-fantasy-filter": flt}))
+        except Exception:
+            continue
+    rows = unretired_pending(pending_body, logs, team_id)
+    return (rows, retired_ids(pending_body, logs)) if with_retired else rows
+
+
+def pending_transactions(league, team_id: int, raw_txs: list | None = None) -> list:
+    """My live pending moves, with names resolved even for free agents."""
     out = []
-    try:
-        raw_txs = _raw(league, "mPendingTransactions").get("transactions", []) or []
-    except Exception as exc:
-        return [{"type": "NOTICE", "status": "ERROR", "process_date": "", "partner": "",
-                 "incoming": [], "outgoing": [], "note": f"Could not read pending moves: {exc}"}]
+    if raw_txs is None:
+        try:
+            raw_txs = fetch_live_pending(league, team_id, league.scoringPeriodId)
+        except Exception as exc:
+            return [{"type": "NOTICE", "status": "ERROR", "process_date": "", "partner": "",
+                     "incoming": [], "outgoing": [], "note": f"Could not read pending moves: {exc}"}]
 
     name_map = {p.playerId: f"{p.name} ({p.position} - {p.proTeam})" for t in league.teams for p in t.roster}
     unknown = {it.get("playerId") for tx in raw_txs for it in tx.get("items", []) or []

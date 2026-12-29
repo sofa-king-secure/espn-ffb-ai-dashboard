@@ -35,6 +35,10 @@ def build_markdown(snap: dict, fa_limit: int = 10) -> str:
                 out.append(f"  - Outgoing: {', '.join(pm['outgoing'])}")
     else:
         out.append("- No pending trades or waiver claims.")
+    if snap.get("pending_error"):
+        out.append(f"- WARNING: ESPN's pending queue couldn't be read ({snap['pending_error']}); assume moves may be pending.")
+    for line in snap.get("actions_outstanding") or []:
+        out.append(f"- Sent from the dashboard, not yet settled by ESPN (treat as pending, don't re-propose): {line}")
 
     out += ["", f"## 2. Matchup (Week {m['week']})",
             f"- Opponent: {mu['opponent']}",

@@ -237,6 +237,56 @@ Continue from your previous plan instead of starting over:
 Write the full updated game plan in the same four sections."""
 
 
+def propose_actions(advisor: Advisor, snap: dict, gameplan: str, blocked: list[str]) -> tuple[list[dict], str]:
+    """Ask the model to turn its plan into concrete roster moves. Returns (raw proposals, summary)."""
+    roster = "\n".join(
+        f"{p['player_id']} | {p['name']} | {p['pos']} | {p['pro_team']} {p.get('opponent', '')} {p.get('kickoff', '')} | "
+        f"slot {p['slot']} | proj {p['projected']} | {p['status'] or 'OK'} | {'LOCKED' if p.get('locked') else 'movable'}"
+        for p in snap["roster"])
+    by_pos: dict = {}
+    for f in snap.get("free_agents", []):
+        by_pos.setdefault(f["pos"], []).append(f)
+    named = {f["player_id"] for f in snap.get("free_agents", []) if f["name"] and f["name"] in (gameplan or "")}
+    pool_rows = []
+    for pos, rows in by_pos.items():
+        top = sorted(rows, key=lambda f: -f["projected"])[:12]
+        top += [f for f in rows if f["player_id"] in named and f not in top]
+        for f in top:
+            pool_rows.append(f"{f['player_id']} | {f['name']} | {f['pos']} | {f['pro_team']} {f.get('opponent', '')} "
+                             f"{f.get('kickoff', '')} | proj {f['projected']} | {f['status'] or 'OK'} | "
+                             f"{'WAIVERS' if f.get('on_waivers') else 'FREE AGENT'} | {f['pct_owned']}% rost")
+    faab = snap.get("faab") or {}
+    budget = (f"FAAB league: budget {faab.get('budget')}, spent {faab.get('spent')}. Include a whole-dollar bid on claims."
+              if faab.get("using") else "Not a FAAB league: claims use waiver priority; leave bid null.")
+    prompt = f"""Turn your game plan into concrete ESPN roster moves I can approve one by one.
+
+YOUR GAME PLAN:
+{gameplan or '(no game plan yet; use the data below)'}
+
+MY ROSTER (player_id | name | pos | game | slot | proj | status | lock):
+{roster}
+
+AVAILABLE (player_id | name | pos | game | proj | status | pool | % rostered):
+{chr(10).join(pool_rows)}
+
+{budget}
+PLAYERS ALREADY IN A PENDING MOVE (never touch these): {', '.join(blocked) or 'none'}
+
+Rules: only moves that are real improvements; an empty list is a valid answer. One player added per move,
+with the exact player to drop if my roster needs room. Never drop a LOCKED player. Use only player_ids
+listed above. Lineup changes are handled separately; don't include them.
+
+Respond with JSON only, no markdown fences:
+{{"actions": [{{"add_player_id": <int or null>, "drop_player_id": <int or null>, "bid": <int or null>,
+"reason": "<one sentence>"}}], "summary": "<one or two sentences>"}}"""
+    raw = advisor.one_shot(prompt)
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        raise ValueError(f"Model did not return JSON: {raw[:300]}")
+    data = json.loads(match.group(0))
+    return [a for a in data.get("actions", []) if isinstance(a, dict)], str(data.get("summary", ""))
+
+
 def context_primer(dossier_md: str, gameplan: str = "") -> str:
     plan = f"\n\nThe game plan you already gave me this week:\n\n{gameplan}" if gameplan else ""
     return (f"{dossier_md}{plan}\n\nThis is my current ESPN fantasy dossier. Keep it as context for my "

@@ -16,7 +16,8 @@ import pandas as pd
 import streamlit as st
 
 from core import cache
-from core.ai_advisor import Advisor, context_primer, gameplan_prompt, recommend_lineup, update_prompt
+from core.ai_advisor import (Advisor, context_primer, gameplan_prompt, propose_actions, recommend_lineup,
+                             update_prompt)
 from core.auth import (AuthStatus, espn_leagues_from_history, find_cookie_db, sanitize_cookies,
                        sync_from_firefox)
 from core.config import ENV_PATH, ENV_SCHEMA, data_dir, lan_ips, load_settings, mask, update_env_file
@@ -25,7 +26,7 @@ from core.intel import build_intel
 from core.confidence import build_confidence
 from core.espn_client import (game_for, EspnError, IR_SLOT, NON_STARTING_SLOTS, SLOT_NAMES, UNSTARTABLE,
                               build_snapshot, connect, discover_my_teams)
-from core import espn_writer, lineup
+from core import actions as act, espn_writer, lineup
 from core.report_docx import build_docx
 
 APP_TITLE = "ESPN FFB AI Analyzer"
@@ -148,6 +149,12 @@ def _pull_espn(week_offset: int) -> tuple[dict, str]:
         snap["confidence"] = build_confidence(league, snap)
     except Exception as exc:
         st.write(f"→ Confidence model skipped: {exc}")
+    snap["action_notes"] = act.reconcile(settings.league_id, settings.team_id, snap) \
+        if snap["meta"].get("mode") != "next" else []
+    for note in snap["action_notes"]:
+        st.write(f"→ {note}")
+    snap["actions_outstanding"] = [act.describe(e) for e in act.load_log(settings.league_id, settings.team_id)
+                                   if e.get("state") in act.BLOCKING]
     return snap, build_markdown(snap)
 
 
@@ -285,7 +292,8 @@ if snap:
 else:
     st.info("No data yet. Fill in the **Configuration** tab, then press **Run analysis**.")
 
-tabs = st.tabs(["Lineup", "Recommended lineup", "Confidence", "Waiver wire", "AI strategy", "Export", "Configuration"])
+tabs = st.tabs(["Lineup", "Recommended lineup", "Confidence", "Waiver wire", "AI strategy", "Actions", "Export",
+                "Configuration"])
 
 
 def _fit(rows: int) -> int:
@@ -736,8 +744,197 @@ with tabs[4]:
                 st.rerun()
 
 
-# ---------------------------------------------------------------- Export tab
+# ---------------------------------------------------------------- Actions tab
+def _refresh_from_espn(label: str) -> bool:
+    with st.status(label, expanded=False) as stt:
+        try:
+            st.session_state.auth = sync_from_firefox(settings)
+            fresh, fresh_md = _pull_espn(0)
+            cache.save_run(fresh, fresh_md)
+            _adopt_run({"snapshot": fresh, "dossier_md": fresh_md, "ai_report": st.session_state.ai_report,
+                        "ai_model": st.session_state.ai_model}, "live")
+            stt.update(label="Refreshed from ESPN", state="complete")
+            return True
+        except Exception as exc:
+            stt.update(label=f"Refresh failed: {exc}", state="error")
+            return False
+
+
+def _lineup_action(snap_: dict) -> tuple[dict | None, list, str]:
+    """Lineup change set to approve: the Recommended-lineup candidate if one is loaded, else the optimizer."""
+    src = st.session_state.candidate_src if st.session_state.candidate else "Optimizer"
+    target = st.session_state.candidate or lineup.optimize(snap_["roster"], snap_["slot_counts"], profile)
+    if lineup.validate(snap_["roster"], target, snap_["slot_counts"]):
+        target = lineup.optimize(snap_["roster"], snap_["slot_counts"], profile)
+        src = "Optimizer"
+    return target, lineup.diff(snap_["roster"], target), src
+
+
 with tabs[5]:
+    if not snap:
+        st.caption("Run an analysis first.")
+    else:
+        lid, tid = settings.league_id, settings.team_id
+        log = act.load_log(lid, tid)
+        blocked = act.outstanding_ids(log) | espn_writer.players_in(snap.get("pending_raw", []))
+        w1, w2, w3 = st.columns([2, 2, 1])
+        w1.caption(f"Lineup writes: **{'on' if settings.enable_lineup_writes else 'off'}** · "
+                   f"Roster writes (claims, adds, drops): **{'on' if settings.enable_roster_writes else 'off'}** "
+                   "(Configuration tab)")
+        w2.caption("Every move is one approval, re-checks ESPN's pending queue right before sending, and refuses "
+                   "anything touching a player already in a pending move. Drops can't be undone.")
+        if w3.button("Refresh from ESPN", width="stretch"):
+            if _refresh_from_espn("Refreshing…"):
+                st.rerun()
+        for line in st.session_state.get("approve_all_report", []) or []:
+            (st.success if line.startswith("✅") else st.error)(line)
+        if snap["meta"].get("mode") == "next":
+            st.warning("This is an upcoming-week snapshot. ESPN only accepts moves for the current week: switch the "
+                       "sidebar to This week and refresh.")
+        for n in snap.get("action_notes", []) or []:
+            st.info(n)
+
+        # ---- pending on ESPN + things this dashboard sent that ESPN hasn't settled
+        st.subheader("Pending")
+        if snap.get("pending_error"):
+            st.error(f"Couldn't read your pending moves from ESPN ({snap['pending_error']}). Roster moves are blocked "
+                     "until a refresh can read them.")
+        live = snap.get("pending_raw", [])
+        names = {p["player_id"]: p["name"] for p in snap["roster"] + snap.get("free_agents", []) + snap.get("league_rosters", [])}
+        if not live and not [e for e in log if e.get("state") in act.BLOCKING]:
+            st.caption("Nothing pending.")
+        for r in live:
+            items = ", ".join(f"{'+' if it.get('type') == 'ADD' else '−' if it.get('type') == 'DROP' else '↔'} "
+                              f"{names.get(it.get('playerId'), 'Player ' + str(it.get('playerId')))}"
+                              for it in r.get("items") or [])
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(f"**{r.get('type', '').replace('_', ' ').title()}** · {r.get('status', '').title()} · {items}"
+                        + (f" · bid ${r['bidAmount']}" if r.get("bidAmount") else ""))
+            if r.get("type") == "WAIVER" and r.get("id"):
+                if c2.button("Cancel claim", key=f"cancel_{r['id']}", disabled=not settings.enable_roster_writes):
+                    res = espn_writer.cancel_claim(snap, r["id"], settings)
+                    st.session_state.approve_all_report = [("✅ " if res["ok"] else "⛔ ") + f"Cancel: {res['message']}"]
+                    if res["ok"]:
+                        for e in log:
+                            if e.get("espn_id") == r["id"]:
+                                act.set_state(lid, tid, e["id"], "cancelled", "Cancelled from the dashboard.")
+                        if _refresh_from_espn("Refreshing after cancel…"):
+                            st.rerun()
+        for e in [e for e in log if e.get("state") in act.BLOCKING and e.get("espn_id") not in {r.get("id") for r in live}]:
+            c1, c2 = st.columns([5, 1])
+            c1.markdown(f"**{act.describe(e)}** · _{e['state']}_ · sent {e['at'].replace('T', ' ')} · {e.get('message', '')}")
+            if c2.button("Mark resolved", key=f"resolve_{e['id']}",
+                         help="Only once you've checked ESPN: this unblocks the players for new moves."):
+                act.set_state(lid, tid, e["id"], "failed", "Cleared by hand after checking ESPN.")
+                st.rerun()
+
+        # ---- proposed moves
+        st.subheader("Proposed moves")
+        a1, a2 = st.columns([1, 3])
+        if a1.button("Ask AI for moves", type="primary", disabled=not settings.ai_key_present()):
+            try:
+                with st.spinner(f"Asking {settings.ai_provider} to turn the plan into moves…"):
+                    raw, summary = propose_actions(_advisor(profile, focus), snap, st.session_state.ai_report,
+                                                   sorted(names.get(i, str(i)) for i in blocked))
+                st.session_state.proposed_actions = act.validate_proposals(snap, raw, blocked)
+                st.session_state.proposed_summary = summary or ("No moves: stand pat." if not raw else "")
+            except Exception as exc:
+                st.error(f"AI request failed: {exc}")
+        a2.caption("The AI reads its latest game plan and your current roster, waivers and pending moves. Use "
+                   "**Generate game plan** or **Update AI** first so the plan is current.")
+        if st.session_state.get("proposed_summary"):
+            st.info(st.session_state.proposed_summary)
+
+        roster_actions = [a for a in st.session_state.get("proposed_actions", []) if not a.get("invalid")]
+        for a in [a for a in st.session_state.get("proposed_actions", []) if a.get("invalid")]:
+            st.caption("Skipped AI suggestion: " + " ".join(a["problems"]) + (f" ({a['reason']})" if a.get("reason") else ""))
+
+        def _run_roster(action):
+            res = espn_writer.submit_roster(snap, action, settings, act.outstanding_ids(act.load_log(lid, tid)))
+            act.record(lid, tid, snap, action, res)
+            return res
+
+        ready, held = [], []
+        for i, a in enumerate(roster_actions):
+            problems = list(a.get("problems", [])) + espn_writer.roster_preflight(
+                snap, a, settings, None if snap.get("pending_error") else snap.get("pending_raw", []),
+                act.outstanding_ids(act.load_log(lid, tid)))
+            with st.container(border=True):
+                proj = ""
+                if a.get("proj_add") is not None or a.get("proj_drop") is not None:
+                    proj = (f" · proj {a['proj_add'] if a.get('proj_add') is not None else '-'} in vs "
+                            f"{a['proj_drop'] if a.get('proj_drop') is not None else '-'} out")
+                st.markdown(f"**{act.describe(a)}**{proj}")
+                if a.get("reason"):
+                    st.caption(a["reason"])
+                with st.expander("Exact request"):
+                    pl = espn_writer.build_roster_payload(snap, a, settings)
+                    st.json(dict(pl, memberId=mask(pl["memberId"])))
+                if problems:
+                    st.warning("Can't send yet:\n\n- " + "\n- ".join(dict.fromkeys(problems)))
+                (held if problems else ready).append(a)
+                if st.button("Approve", key=f"approve_{i}", type="primary", disabled=bool(problems)):
+                    res = _run_roster(a)
+                    st.session_state.approve_all_report = [("✅ " if res.get("ok") else "⛔ ") +
+                                                           f"{act.describe(a)}: {res.get('message', '')}"]
+                    st.session_state.proposed_actions = [x for x in st.session_state.proposed_actions if x is not a]
+                    if res.get("ok") and a["kind"] != "claim":
+                        _refresh_from_espn("Roster changed: refreshing…")
+                    st.rerun()
+
+        # lineup as one more approvable action
+        target, lmoves, lsrc = _lineup_action(snap)
+        with st.container(border=True):
+            if not lmoves:
+                st.markdown(f"**Lineup** · already matches the {lsrc.lower()} recommendation.")
+            else:
+                st.markdown(f"**Lineup** · {len(lmoves)} change(s) from {lsrc}: " + "; ".join(
+                    f"{m['name']} {m['from']}→{m['to']}" for m in lmoves))
+                lprob = espn_writer.preflight(snap, lmoves, settings)
+                if lprob:
+                    st.warning("Can't send yet:\n\n- " + "\n- ".join(lprob))
+                if st.button("Approve lineup", key="approve_lineup", disabled=bool(lprob)):
+                    res = espn_writer.submit(snap, lmoves, settings)
+                    st.session_state.approve_all_report = [("✅ " if res.get("ok") else "⛔ ") + "Lineup: " +
+                                                           (res.get("message") or "; ".join(res.get("problems", [])))]
+                    if res.get("ok"):
+                        _refresh_from_espn("Lineup changed: refreshing…")
+                    st.rerun()
+
+        # approve everything in order: roster moves, refresh, then the lineup on the fresh roster
+        if ready or lmoves:
+            st.markdown("---")
+            sure = st.checkbox(f"Approve all: send the {len(ready)} ready move(s) above, refresh, then set the lineup. "
+                               "I understand drops can't be undone."
+                               + (f" ({len(held)} flagged move(s) will be skipped.)" if held else ""))
+            if st.button("Approve all", type="primary", disabled=not sure):
+                out_msgs = [f"⛔ Skipped (flagged): {act.describe(a)}" for a in held]
+                for a in list(ready):
+                    res = _run_roster(a)
+                    out_msgs.append(("✅ " if res.get("ok") else "⛔ ") + f"{act.describe(a)}: {res.get('message', '')}")
+                st.session_state.proposed_actions = held
+                if any(a["kind"] != "claim" for a in ready):
+                    _refresh_from_espn("Roster changed: refreshing…")
+                fresh = st.session_state.snapshot
+                _, fmoves, fsrc = _lineup_action(fresh)
+                if fmoves:
+                    res = espn_writer.submit(fresh, fmoves, settings)
+                    out_msgs.append(("✅ " if res.get("ok") else "⛔ ") + "Lineup: " +
+                                    (res.get("message") or "; ".join(res.get("problems", []))))
+                st.session_state.approve_all_report = out_msgs
+                st.rerun()
+
+        # ---- history
+        if log:
+            with st.expander(f"History ({len(log)})"):
+                st.dataframe(pd.DataFrame([{"Sent": e["at"].replace("T", " "), "Week": e["week"], "Move": act.describe(e),
+                                            "State": e["state"], "ESPN": e.get("espn_status") or "",
+                                            "Note": e.get("message", "")} for e in reversed(log)]),
+                             hide_index=True, width="stretch")
+
+
+# ---------------------------------------------------------------- Export tab
+with tabs[6]:
     if not snap:
         st.caption("Run an analysis first.")
     else:
@@ -766,7 +963,7 @@ with tabs[5]:
 
 
 # ---------------------------------------------------------------- Configuration tab
-with tabs[6]:
+with tabs[7]:
     st.caption(f"Settings are stored in `{ENV_PATH}`. Secret fields are never displayed; leave them blank to keep the "
                "current value.")
     with st.container(border=True):
@@ -800,7 +997,7 @@ with tabs[6]:
         updates = {}
         espn_keys = {"ESPN_LEAGUE_ID", "ESPN_TEAM_ID", "SEASON_YEAR", "ESPN_SWID", "ESPN_S2",
                      "FIREFOX_AUTO_SYNC", "FIREFOX_PROFILE_PATH"}
-        safety_keys = {"ENABLE_LINEUP_WRITES", "LAN_ACCESS", "FFB_DATA_DIR"}
+        safety_keys = {"ENABLE_LINEUP_WRITES", "ENABLE_ROSTER_WRITES", "LAN_ACCESS", "FFB_DATA_DIR"}
         groups = {"ESPN": [f for f in ENV_SCHEMA if f[0] in espn_keys],
                   "AI providers & intel": [f for f in ENV_SCHEMA if f[0] not in espn_keys | safety_keys],
                   "Safety & storage": [f for f in ENV_SCHEMA if f[0] in safety_keys]}
@@ -818,9 +1015,11 @@ with tabs[6]:
                     opts = ["gemini", "anthropic", "openai"]
                     val = col.selectbox(key, opts, index=opts.index(settings.ai_provider)
                                         if settings.ai_provider in opts else 0, help=help_text)
-                elif key in ("FIREFOX_AUTO_SYNC", "ENABLE_LINEUP_WRITES", "LAN_ACCESS", "SLEEPER_INTEL", "AI_WEB_SEARCH"):
+                elif key in ("FIREFOX_AUTO_SYNC", "ENABLE_LINEUP_WRITES", "ENABLE_ROSTER_WRITES", "LAN_ACCESS",
+                             "SLEEPER_INTEL", "AI_WEB_SEARCH"):
                     cur = {"FIREFOX_AUTO_SYNC": settings.firefox_auto_sync, "LAN_ACCESS": settings.lan_access,
                            "ENABLE_LINEUP_WRITES": settings.enable_lineup_writes,
+                           "ENABLE_ROSTER_WRITES": settings.enable_roster_writes,
                            "SLEEPER_INTEL": settings.sleeper_intel, "AI_WEB_SEARCH": settings.ai_web_search}[key]
                     val = "true" if col.checkbox(key, value=cur, help=help_text) else "false"
                 elif secret:

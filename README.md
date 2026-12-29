@@ -115,6 +115,24 @@ On the **AI strategy** tab, **Update AI** is for after you've acted on the plan:
 lists what changed (adds, drops, lineup moves, new pending claims), and has the AI continue from its last plan in
 the same conversation, marking what's done and re-checking what the changes affect.
 
+## Actions: approve AI moves
+The **Actions** tab turns the AI's plan into concrete ESPN moves you approve: waiver claims, free-agent
+add/drops, drops, and the lineup. Turn on `ENABLE_ROSTER_WRITES` (claims/adds/drops) and
+`ENABLE_LINEUP_WRITES` (lineup) in Configuration; both are off by default.
+
+- **Ask AI for moves** reads the latest game plan, roster, waiver pool and pending moves and proposes moves
+  (or none). Every player ID it names is checked against ESPN's data before anything can be sent.
+- **Approve** sends one move; **Approve all** sends every unflagged move, refreshes, then sets the lineup on
+  the updated roster. Flagged moves are skipped and stay on screen.
+- **No duplicates.** Right before each send the app re-reads ESPN's pending queue and transaction log and
+  refuses any move touching a player already in a pending claim or trade. Moves it sent are tracked until ESPN
+  shows them processed, failed or cancelled; anything ESPN hasn't confirmed keeps blocking those players until
+  you check ESPN and clear it.
+- **Cancel claim** withdraws a pending waiver claim. Drops can't be undone, and the app refuses to drop a player
+  whose game has started.
+
+Trades aren't supported yet. ESPN's write endpoint is unofficial and can change without notice.
+
 ## Access from other devices
 Off by default: the app listens on 127.0.0.1 only. To reach it from another computer on your private network
 or over VPN, check **LAN_ACCESS** in Configuration, save, and restart `python launch.py`. The launcher prints
